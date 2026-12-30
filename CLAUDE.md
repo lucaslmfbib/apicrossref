@@ -4,7 +4,8 @@ Ferramentas para consultar a API pública da Crossref (`/works`): biblioteca Pyt
 
 ## Estrutura
 - `crossref_client.py`: toda a lógica de acesso à API (busca, paginação por cursor/offset, filtros, DOI). Mudanças de comportamento começam aqui.
-- `streamlit_app.py`: interface web (busca, gráficos, rankings, cache, downloads JSON/CSV/Parquet).
+- `streamlit_app.py`: interface web (busca, gráficos, rankings, cache, downloads JSON/CSV/Parquet). A aba "Metadados por DOI ou ISBN" (`render_metadata_tab`) usa `metadata_lookup.py`.
+- `metadata_lookup.py`: metadados por DOI ou ISBN. Normaliza e valida identificadores (`identificar`), busca na Crossref (`/works/{doi}`, `filter=isbn:` só com dígitos, sem hífens) e, para ISBN sem DOI, na Open Library. Devolve registros planos (`flatten_crossref`, `flatten_openlibrary`) com os mesmos campos e o original em `_bruto`. BibTeX vem de `/works/{doi}/transform/application/x-bibtex`. Novas tentativas em 429.
 - `Untitled-1.py`: CLI, um wrapper fino sobre `crossref_client.py`. O nome é herdado; renomear exige atualizar README e `.vscode/launch.json`.
 - `notebooks/`: tutoriais e um notebook pronto para o Colab (`Crossref_Insight_Colab.ipynb`).
 - `.vscode/`: configurações de execução/debug (Streamlit e CLI).

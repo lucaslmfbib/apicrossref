@@ -66,7 +66,8 @@ streamlit run streamlit_app.py
 ```
 
 A interface permite:
-- busca por query ou por DOI;
+- busca por query;
+- metadados completos por DOI ou ISBN, um ou vários de uma vez (Crossref + Open Library);
 - coleta multipágina para retornar mais resultados;
 - escolha da estratégia de paginação (`cursor` recomendado para volume alto, ou `offset`);
 - filtros no formato `key=value`;
@@ -78,6 +79,23 @@ A interface permite:
 - cache de consultas (com botão para limpar cache);
 - tabela otimizada com preview para evitar lentidão em datasets grandes;
 - download dos resultados em JSON, CSV e Parquet.
+
+### Metadados por DOI ou ISBN
+
+Na aba **Metadados por DOI ou ISBN**, cole um identificador por linha (até 100). Aceita `10.xxxx/...`,
+links `https://doi.org/...`, ISBN-10 ou ISBN-13, com ou sem hífens (o dígito verificador é conferido).
+
+- **DOI**: consulta `/works/{doi}` na Crossref.
+- **ISBN**: consulta `/works?filter=isbn:...` na Crossref, que só tem livros e capítulos com DOI registrado.
+  Se não achar, consulta a [Open Library](https://openlibrary.org/developers/api) (opção ligada por padrão),
+  onde estão muitos livros sem DOI, inclusive de editoras brasileiras.
+- Campos: título, subtítulo, tipo, autores, editores, ano e data, periódico ou livro, volume, fascículo,
+  páginas, edição, editora, local, ISSN, ISBN, idioma, assuntos, resumo, licença, financiadores,
+  citações, referências e URL. A coluna **Fonte** diz de onde veio cada registro.
+- Downloads: CSV, Excel, JSON bruto e referências em BibTeX (geradas pela Crossref, só para obras com DOI).
+
+A lógica fica em `metadata_lookup.py`. A Crossref às vezes responde 429 (limite de consultas);
+o app tenta de novo algumas vezes, e preencher o `mailto` na barra lateral ajuda.
 
 Para análise maior, use por exemplo:
 - `Rows por página = 200`

@@ -14,7 +14,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from crossref_client import get_by_doi, get_works, normalize_item
+from crossref_client import get_works, normalize_item
+from metadata_lookup import buscar_metadados, crossref_bibtex
 
 WORKS_ENDPOINT = "https://api.crossref.org/works"
 DOCS_URL = "https://api.crossref.org"
@@ -851,58 +852,170 @@ def render_query_results(
     render_api_details(js=js, status=status, query_params=params, filters=filters, timeout=timeout)
 
 
-def render_doi_result(item: Dict[str, Any]) -> None:
-    """Renderiza painel da busca por DOI."""
-    normalized_item = normalize_item(item)
-    authors = get_authors(item)
-    year = get_year(item)
+MAX_IDENTIFICADORES = 100
 
-    st.success("DOI encontrado com sucesso.")
+# Rótulos em português para os campos de metadata_lookup, na ordem de exibição.
+ROTULOS_METADADOS = {
+    "entrada": "Entrada",
+    "tipo_entrada": "DOI/ISBN",
+    "status": "Status",
+    "fonte": "Fonte",
+    "doi": "DOI",
+    "titulo": "Título",
+    "subtitulo": "Subtítulo",
+    "tipo": "Tipo",
+    "autores": "Autores",
+    "editores": "Editores/organizadores",
+    "ano": "Ano",
+    "data_publicacao": "Data de publicação",
+    "periodico_ou_livro": "Periódico ou livro",
+    "volume": "Volume",
+    "fasciculo": "Fascículo",
+    "paginas": "Páginas",
+    "edicao": "Edição",
+    "editora": "Editora",
+    "local": "Local",
+    "issn": "ISSN",
+    "isbn": "ISBN",
+    "idioma": "Idioma",
+    "assuntos": "Assuntos",
+    "resumo": "Resumo",
+    "licenca": "Licença",
+    "financiadores": "Financiadores",
+    "citacoes": "Citações",
+    "referencias": "Referências",
+    "url": "URL",
+}
 
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Ano", year if year is not None else "-")
-    col2.metric("Tipo", item.get("type", "-"))
-    col3.metric("Autores", len(authors))
-    col4.metric("Referências", get_reference_count(item) or "-")
-    col5.metric("Citações", item.get("is-referenced-by-count", "-"))
 
-    st.markdown("**Metadados principais**")
-    metadata = {
-        "DOI": item.get("DOI"),
-        "Título": get_title(item),
-        "Publisher": item.get("publisher"),
-        "Idioma": item.get("language", "-"),
-        "Periódico": (item.get("container-title", []) or ["-"])[0],
-        "URL": item.get("URL", "-"),
+@st.cache_data(show_spinner=False, ttl=3600)
+def _buscar_metadados_cached(texto: str, mailto: Optional[str], timeout: float, usar_openlibrary: bool):
+    return buscar_metadados(texto, mailto=mailto, timeout=timeout, usar_openlibrary=usar_openlibrary)
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def _bibtex_cached(doi: str, mailto: Optional[str], timeout: float) -> Optional[str]:
+    return crossref_bibtex(doi, mailto=mailto, timeout=timeout)
+
+
+def registros_para_df(registros: List[Dict[str, Any]]) -> pd.DataFrame:
+    linhas = [{rotulo: r.get(campo) for campo, rotulo in ROTULOS_METADADOS.items()} for r in registros]
+    return pd.DataFrame(linhas, columns=list(ROTULOS_METADADOS.values()))
+
+
+def render_ficha(registro: Dict[str, Any], mailto: Optional[str], timeout: float) -> None:
+    """Mostra todos os metadados de uma obra, campo a campo."""
+    campos = {
+        rotulo: registro.get(campo)
+        for campo, rotulo in ROTULOS_METADADOS.items()
+        if campo not in ("entrada", "tipo_entrada", "status") and registro.get(campo) not in (None, "")
     }
-    st.dataframe(pd.DataFrame([metadata]), use_container_width=True, hide_index=True)
+    st.dataframe(
+        pd.DataFrame({"Campo": list(campos), "Valor": [str(v) for v in campos.values()]}),
+        use_container_width=True,
+        hide_index=True,
+    )
+    if registro.get("doi"):
+        bibtex = _bibtex_cached(registro["doi"], mailto, timeout)
+        if bibtex:
+            st.markdown("**Referência em BibTeX** (gerada pela Crossref)")
+            st.code(bibtex, language="bibtex")
+    with st.expander("Ver registro bruto da fonte (JSON)"):
+        st.json(registro.get("_bruto") or {})
 
-    if authors:
-        st.markdown("**Autores**")
-        st.dataframe(
-            pd.DataFrame({"autor": authors, "ordem": list(range(1, len(authors) + 1))}),
-            use_container_width=True,
-            hide_index=True,
+
+def render_metadata_tab(mailto: Optional[str], timeout: float) -> None:
+    """Aba de metadados: um ou vários DOIs/ISBNs, com Crossref e Open Library."""
+    st.markdown(
+        "Cole **um DOI ou ISBN por linha** (até 100). Aceita `10.xxxx/...`, links `https://doi.org/...`, "
+        "ISBN-10 ou ISBN-13, com ou sem hífens."
+    )
+    with st.form("metadata_form"):
+        entradas_raw = st.text_area(
+            "DOIs e ISBNs",
+            value="10.1038/s41586-020-2649-2\n978-85-359-1484-9",
+            height=140,
         )
+        usar_openlibrary = st.checkbox(
+            "Se o ISBN não estiver na Crossref, buscar na Open Library",
+            value=True,
+            help="A Crossref só tem livros com DOI registrado. Muitos livros brasileiros estão só na Open Library.",
+        )
+        submit = st.form_submit_button("Buscar metadados", type="primary")
 
-    st.download_button(
-        label="Baixar JSON do DOI",
-        data=json.dumps(item, ensure_ascii=False, indent=2),
-        file_name="crossref_doi.json",
+    if not submit:
+        return
+
+    entradas = list(dict.fromkeys(l.strip() for l in entradas_raw.splitlines() if l.strip()))
+    if not entradas:
+        st.warning("Informe ao menos um DOI ou ISBN.")
+        return
+    if len(entradas) > MAX_IDENTIFICADORES:
+        st.warning(f"Serão consultados só os primeiros {MAX_IDENTIFICADORES} identificadores.")
+        entradas = entradas[:MAX_IDENTIFICADORES]
+
+    registros: List[Dict[str, Any]] = []
+    progresso = st.progress(0.0, text="Consultando...")
+    for n, entrada in enumerate(entradas, start=1):
+        registros.extend(_buscar_metadados_cached(entrada, mailto, timeout, usar_openlibrary))
+        progresso.progress(n / len(entradas), text=f"Consultando {n} de {len(entradas)}...")
+    progresso.empty()
+
+    encontrados = [r for r in registros if r.get("status") == "Encontrado"]
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Identificadores", len(entradas))
+    col2.metric("Obras encontradas", len(encontrados))
+    col3.metric("Não encontrados / erros", len([r for r in registros if r.get("status") != "Encontrado"]))
+
+    df = registros_para_df(registros)
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    col_csv, col_xlsx, col_json = st.columns(3)
+    col_csv.download_button(
+        "Baixar CSV",
+        data=df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="metadados_doi_isbn.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+    buffer = io.BytesIO()
+    try:
+        df.to_excel(buffer, index=False, sheet_name="Metadados")
+        col_xlsx.download_button(
+            "Baixar Excel",
+            data=buffer.getvalue(),
+            file_name="metadados_doi_isbn.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+    except ImportError:
+        col_xlsx.caption("Instale openpyxl para exportar em Excel.")
+    col_json.download_button(
+        "Baixar JSON bruto",
+        data=json.dumps([r.get("_bruto") for r in encontrados], ensure_ascii=False, indent=2),
+        file_name="metadados_doi_isbn.json",
         mime="application/json",
         use_container_width=True,
     )
 
-    st.download_button(
-        label="Baixar CSV do DOI",
-        data=rows_to_csv([normalized_item]),
-        file_name="crossref_doi.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
+    dois = [r["doi"] for r in encontrados if r.get("doi")]
+    if dois:
+        bibtex_todos = "\n\n".join(filter(None, (_bibtex_cached(d, mailto, timeout) for d in dois)))
+        if bibtex_todos:
+            st.download_button(
+                "Baixar referências em BibTeX (.bib)",
+                data=bibtex_todos.encode("utf-8"),
+                file_name="referencias.bib",
+                mime="application/x-bibtex",
+                use_container_width=True,
+            )
 
-    with st.expander("Ver JSON bruto do DOI"):
-        st.json(item)
+    if encontrados:
+        st.subheader("Ficha de cada obra")
+        for r in encontrados:
+            rotulo = f"{r.get('titulo') or 'Sem título'} · {r.get('fonte')} · {r.get('entrada')}"
+            with st.expander(rotulo, expanded=len(encontrados) == 1):
+                render_ficha(r, mailto, timeout)
 
 
 def main() -> None:
@@ -969,7 +1082,7 @@ def main() -> None:
             st.cache_data.clear()
             st.success("Cache limpo.")
 
-    query_tab, doi_tab = st.tabs(["Busca por Query", "Busca por DOI"])
+    query_tab, doi_tab = st.tabs(["Busca por Query", "Metadados por DOI ou ISBN"])
 
     with query_tab:
         with st.form("query_form"):
@@ -1067,28 +1180,7 @@ def main() -> None:
                         )
 
     with doi_tab:
-        with st.form("doi_form"):
-            doi = st.text_input("DOI", value="10.1038/s41586-020-2649-2")
-            doi_submit = st.form_submit_button("Buscar DOI", type="primary")
-
-        if doi_submit:
-            if not doi.strip():
-                st.warning("Informe um DOI válido.")
-            else:
-                try:
-                    with st.spinner("Consultando DOI..."):
-                        item = get_by_doi(
-                            doi.strip(),
-                            timeout=float(timeout),
-                            mailto=mailto.strip() or None,
-                        )
-                except requests.RequestException as error:
-                    st.error(f"Erro de rede: {error}")
-                else:
-                    if item is None:
-                        st.error("DOI não encontrado.")
-                    else:
-                        render_doi_result(item)
+        render_metadata_tab(mailto=mailto.strip() or None, timeout=float(timeout))
 
 
 if __name__ == "__main__":
