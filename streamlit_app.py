@@ -158,6 +158,54 @@ def inject_styles() -> None:
             border-radius: 14px;
             padding: 0.5rem 0.7rem;
         }
+
+        /* Abas como botões: com borda, fundo e destaque na selecionada. */
+        div[data-testid="stTabs"] [role="tablist"] {
+            gap: 0.5rem;
+            flex-wrap: wrap;
+            padding: 0.2rem 0 0.6rem 0;
+        }
+
+        div[data-testid="stTab"] {
+            background: #ffffff;
+            border: 1px solid #c9e0d5;
+            border-radius: 999px;
+            padding: 0.42rem 1rem;
+            height: auto;
+            box-shadow: 0 1px 2px rgba(15, 42, 33, 0.06);
+            transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+
+        div[data-testid="stTab"] p {
+            color: #1f4c3d;
+            font-weight: 600;
+            font-size: 0.92rem;
+        }
+
+        div[data-testid="stTab"]:hover {
+            background: #edf7f2;
+            border-color: var(--brand);
+            box-shadow: 0 2px 6px rgba(11, 110, 79, 0.15);
+        }
+
+        div[data-testid="stTab"][aria-selected="true"] {
+            background: var(--brand);
+            border-color: var(--brand);
+            box-shadow: 0 2px 8px rgba(11, 110, 79, 0.28);
+        }
+
+        div[data-testid="stTab"][aria-selected="true"] p {
+            color: #ffffff;
+        }
+
+        div[data-testid="stTab"]:focus-visible {
+            outline: 2px solid var(--brand);
+            outline-offset: 2px;
+        }
+
+        div[data-testid="stTabs"] .react-aria-SelectionIndicator {
+            display: none;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -951,7 +999,9 @@ def render_analise_bibliometrica(registros: List[Dict[str, Any]], chave: str, bu
         "Registros da Open Library não têm citações."
     )
 
-    abas = st.tabs(["Produção e citações", "Autores", "Periódicos e editoras", "Palavras e assuntos", "Redes"])
+    st.markdown("**Escolha a análise:**")
+    abas = st.tabs(["📈 Produção e citações", "👥 Autores", "📚 Periódicos e editoras",
+                    "🔤 Palavras e assuntos", "🕸️ Redes"])
 
     with abas[0]:
         col1, col2 = st.columns(2)
@@ -1507,7 +1557,7 @@ def main() -> None:
             st.cache_data.clear()
             st.success("Cache limpo.")
 
-    query_tab, doi_tab = st.tabs(["Busca por Query", "Metadados (DOI, ISBN, título ou revista)"])
+    query_tab, doi_tab = st.tabs(["🔎 Busca por Query", "🏷️ Metadados (DOI, ISBN, título ou revista)"])
 
     with query_tab:
         with st.form("query_form"):
