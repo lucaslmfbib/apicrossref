@@ -67,7 +67,7 @@ streamlit run streamlit_app.py
 
 A interface permite:
 - busca por query;
-- metadados completos por DOI ou ISBN, um ou vários de uma vez (Crossref + Open Library);
+- metadados completos por DOI, ISBN, título da obra ou nome da revista (Crossref + Open Library), com exportação de todos os campos;
 - coleta multipágina para retornar mais resultados;
 - escolha da estratégia de paginação (`cursor` recomendado para volume alto, ou `offset`);
 - filtros no formato `key=value`;
@@ -80,9 +80,11 @@ A interface permite:
 - tabela otimizada com preview para evitar lentidão em datasets grandes;
 - download dos resultados em JSON, CSV e Parquet.
 
-### Metadados por DOI ou ISBN
+### Metadados (DOI, ISBN, título ou revista)
 
-Na aba **Metadados por DOI ou ISBN**, cole um identificador por linha (até 100). Aceita `10.xxxx/...`,
+A aba **Metadados** tem três modos de busca.
+
+**DOI ou ISBN**: cole um identificador por linha (até 100). Aceita `10.xxxx/...`,
 links `https://doi.org/...`, ISBN-10 ou ISBN-13, com ou sem hífens (o dígito verificador é conferido).
 
 - **DOI**: consulta `/works/{doi}` na Crossref.
@@ -93,6 +95,18 @@ links `https://doi.org/...`, ISBN-10 ou ISBN-13, com ou sem hífens (o dígito v
   páginas, edição, editora, local, ISSN, ISBN, idioma, assuntos, resumo, licença, financiadores,
   citações, referências e URL. A coluna **Fonte** diz de onde veio cada registro.
 - Downloads: CSV, Excel, JSON bruto e referências em BibTeX (geradas pela Crossref, só para obras com DOI).
+
+**Título da obra**: busca pelo título (`query.title` da Crossref), com tipo de obra (artigo, livro ou capítulo,
+tese ou dissertação, trabalho em evento), autor e intervalo de anos opcionais. Pareceres e conjuntos de dados
+são retirados dos resultados. Opcionalmente inclui livros da Open Library. Teses brasileiras raramente têm DOI;
+para elas, a BDTD e o Oasisbr têm cobertura maior.
+
+**Nome da revista**: busca no endpoint `/journals` da Crossref e mostra editora, ISSN impresso e eletrônico,
+número de DOIs, anos com DOI e cobertura de resumos e referências. Use os acentos como no nome da revista.
+
+**Todos os metadados**: além da tabela com os campos principais, os downloads trazem tudo o que a fonte devolveu:
+o Excel tem as abas "Principais" e "Todos os campos" (inclusive a lista de referências), e há um CSV com todos
+os campos e o JSON bruto.
 
 A lógica fica em `metadata_lookup.py`. A Crossref às vezes responde 429 (limite de consultas);
 o app tenta de novo algumas vezes, e preencher o `mailto` na barra lateral ajuda.

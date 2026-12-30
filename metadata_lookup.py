@@ -137,8 +137,8 @@ def flatten_crossref(item: Dict[str, Any]) -> Dict[str, Any]:
         "tipo": item.get("type"),
         "autores": _pessoas(item.get("author")) or None,
         "editores": _pessoas(item.get("editor")) or None,
-        "ano": (_data_crossref(item, "issued", "published") or "")[:4] or None,
-        "data_publicacao": _data_crossref(item, "published-print", "published-online", "issued"),
+        "ano": (_data_crossref(item, "issued", "published", "approved") or "")[:4] or None,
+        "data_publicacao": _data_crossref(item, "published-print", "published-online", "issued", "approved"),
         "periodico_ou_livro": "; ".join(item.get("container-title") or []) or None,
         "volume": item.get("volume"),
         "fasciculo": item.get("issue"),
@@ -146,6 +146,7 @@ def flatten_crossref(item: Dict[str, Any]) -> Dict[str, Any]:
         "edicao": item.get("edition-number"),
         "editora": item.get("publisher"),
         "local": item.get("publisher-location"),
+        "instituicao": "; ".join(i.get("name", "") for i in item.get("institution") or []) or None,
         "issn": "; ".join(item.get("ISSN") or []) or None,
         "isbn": "; ".join(isbns) or None,
         "idioma": item.get("language"),
@@ -240,6 +241,101 @@ def openlibrary_por_isbn(isbn13: str, *, timeout: float = 20.0) -> Optional[Dict
         if dados.get(f"ISBN:{i}"):
             return dados[f"ISBN:{i}"]
     return None
+
+
+# ------------------------------------------------------- Busca por título ---
+# Tipos de obra oferecidos na interface → tipos da Crossref (vários = "ou").
+TIPOS_OBRA = {
+    "Qualquer": [],
+    "Artigo de periódico": ["journal-article"],
+    "Livro ou capítulo": ["book", "monograph", "edited-book", "reference-book", "book-chapter"],
+    "Trabalho acadêmico (tese/dissertação)": ["dissertation"],
+    "Trabalho em evento": ["proceedings-article"],
+}
+# Registros que atrapalham uma busca por título (pareceres, conjuntos de dados etc.).
+TIPOS_RUIDO = {"peer-review", "component", "dataset", "grant", "database"}
+
+
+def crossref_por_titulo(titulo: str, *, tipo: str = "Qualquer", autor: Optional[str] = None,
+                        ano_de: Optional[int] = None, ano_ate: Optional[int] = None, linhas: int = 10,
+                        mailto: Optional[str] = None, timeout: float = 20.0) -> List[Dict[str, Any]]:
+    """Obras cujo título se parece com o texto, da mais à menos relevante."""
+    filtros = [f"type:{t}" for t in TIPOS_OBRA.get(tipo, [])]
+    if ano_de:
+        filtros.append(f"from-pub-date:{ano_de}")
+    if ano_ate:
+        filtros.append(f"until-pub-date:{ano_ate}")
+    params: Dict[str, Any] = {"query.title": titulo, "rows": min(linhas * 2, 100)}
+    if autor:
+        params["query.author"] = autor
+    if filtros:
+        params["filter"] = ",".join(filtros)
+    resp = _get(WORKS_API_URL, params=params, headers=build_headers(mailto), timeout=timeout)
+    resp.raise_for_status()
+    itens = resp.json().get("message", {}).get("items", [])
+    itens = [i for i in itens if i.get("type") not in TIPOS_RUIDO]
+    return [{**flatten_crossref(i), "relevancia": round(i.get("score", 0), 1)} for i in itens[:linhas]]
+
+
+def openlibrary_por_titulo(titulo: str, *, autor: Optional[str] = None, linhas: int = 10,
+                           timeout: float = 20.0) -> List[Dict[str, Any]]:
+    """Livros da Open Library com esse título (útil para livros sem DOI)."""
+    params = {"title": titulo, "limit": linhas,
+              "fields": "key,title,subtitle,author_name,first_publish_year,publisher,publish_place,"
+                        "isbn,number_of_pages_median,language,subject,edition_count"}
+    if autor:
+        params["author"] = autor
+    resp = _get("https://openlibrary.org/search.json", params=params, timeout=timeout)
+    resp.raise_for_status()
+    registros = []
+    for doc in resp.json().get("docs", []):
+        isbns = doc.get("isbn") or []
+        isbn13 = sorted(i for i in isbns if len(i) == 13)
+        registros.append({
+            "fonte": "Open Library", "doi": None,
+            "titulo": doc.get("title"), "subtitulo": doc.get("subtitle"), "tipo": "book",
+            "autores": "; ".join(doc.get("author_name") or []) or None,
+            "ano": str(doc["first_publish_year"]) if doc.get("first_publish_year") else None,
+            "editora": "; ".join((doc.get("publisher") or [])[:5]) or None,
+            "local": "; ".join((doc.get("publish_place") or [])[:5]) or None,
+            "paginas": str(doc["number_of_pages_median"]) if doc.get("number_of_pages_median") else None,
+            "isbn": "; ".join((isbn13 or isbns)[:5]) or None,
+            "idioma": "; ".join(doc.get("language") or []) or None,
+            "assuntos": "; ".join((doc.get("subject") or [])[:15]) or None,
+            "edicao": f"{doc['edition_count']} edições" if doc.get("edition_count") else None,
+            "url": f"https://openlibrary.org{doc['key']}" if doc.get("key") else None,
+            "_bruto": doc,
+        })
+    return registros
+
+
+def crossref_revistas(nome: str, *, linhas: int = 10, mailto: Optional[str] = None,
+                      timeout: float = 20.0) -> List[Dict[str, Any]]:
+    """Periódicos cujo nome se parece com o texto (endpoint /journals da Crossref)."""
+    resp = _get(WORKS_API_URL.replace("/works", "/journals"), params={"query": nome, "rows": linhas},
+                headers=build_headers(mailto), timeout=timeout)
+    resp.raise_for_status()
+    registros = []
+    for j in resp.json().get("message", {}).get("items", []):
+        issn = {t.get("type"): t.get("value") for t in j.get("issn-type") or []}
+        cobertura = j.get("coverage") or {}
+        contagens = j.get("counts") or {}
+        anos = sorted(int(a[0]) for a in ((j.get("breakdowns") or {}).get("dois-by-issued-year") or []) if a)
+        principal = issn.get("electronic") or issn.get("print") or (j.get("ISSN") or [None])[0]
+        registros.append({
+            "revista": j.get("title"),
+            "editora": j.get("publisher"),
+            "issn_impresso": issn.get("print"),
+            "issn_eletronico": issn.get("electronic"),
+            "assuntos": "; ".join(s.get("name", "") for s in j.get("subjects") or []) or None,
+            "total_dois": contagens.get("total-dois"),
+            "anos": f"{anos[0]}–{anos[-1]}" if anos else None,
+            "com_resumo": f"{cobertura.get('abstracts-current', 0):.0%}" if "abstracts-current" in cobertura else None,
+            "com_referencias": f"{cobertura.get('references-current', 0):.0%}" if "references-current" in cobertura else None,
+            "url_issn": f"https://portal.issn.org/resource/ISSN/{principal}" if principal else None,
+            "_bruto": j,
+        })
+    return registros
 
 
 # ------------------------------------------------------------- Entrada única --

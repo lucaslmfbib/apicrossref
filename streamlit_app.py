@@ -15,7 +15,14 @@ import requests
 import streamlit as st
 
 from crossref_client import get_works, normalize_item
-from metadata_lookup import buscar_metadados, crossref_bibtex
+from metadata_lookup import (
+    TIPOS_OBRA,
+    buscar_metadados,
+    crossref_bibtex,
+    crossref_por_titulo,
+    crossref_revistas,
+    openlibrary_por_titulo,
+)
 
 WORKS_ENDPOINT = "https://api.crossref.org/works"
 DOCS_URL = "https://api.crossref.org"
@@ -875,6 +882,7 @@ ROTULOS_METADADOS = {
     "edicao": "Edição",
     "editora": "Editora",
     "local": "Local",
+    "instituicao": "Instituição",
     "issn": "ISSN",
     "isbn": "ISBN",
     "idioma": "Idioma",
@@ -882,6 +890,7 @@ ROTULOS_METADADOS = {
     "resumo": "Resumo",
     "licenca": "Licença",
     "financiadores": "Financiadores",
+    "relevancia": "Relevância",
     "citacoes": "Citações",
     "referencias": "Referências",
     "url": "URL",
@@ -898,16 +907,96 @@ def _bibtex_cached(doi: str, mailto: Optional[str], timeout: float) -> Optional[
     return crossref_bibtex(doi, mailto=mailto, timeout=timeout)
 
 
-def registros_para_df(registros: List[Dict[str, Any]]) -> pd.DataFrame:
-    linhas = [{rotulo: r.get(campo) for campo, rotulo in ROTULOS_METADADOS.items()} for r in registros]
-    return pd.DataFrame(linhas, columns=list(ROTULOS_METADADOS.values()))
+@st.cache_data(show_spinner=False, ttl=3600)
+def _titulo_cached(titulo: str, tipo: str, autor: Optional[str], ano_de: Optional[int], ano_ate: Optional[int],
+                   linhas: int, incluir_openlibrary: bool, mailto: Optional[str], timeout: float):
+    registros = crossref_por_titulo(titulo, tipo=tipo, autor=autor, ano_de=ano_de, ano_ate=ano_ate,
+                                    linhas=linhas, mailto=mailto, timeout=timeout)
+    if incluir_openlibrary:
+        registros += openlibrary_por_titulo(titulo, autor=autor, linhas=linhas, timeout=timeout)
+    return registros
 
 
-def render_ficha(registro: Dict[str, Any], mailto: Optional[str], timeout: float) -> None:
-    """Mostra todos os metadados de uma obra, campo a campo."""
+@st.cache_data(show_spinner=False, ttl=3600)
+def _revistas_cached(nome: str, linhas: int, mailto: Optional[str], timeout: float):
+    return crossref_revistas(nome, linhas=linhas, mailto=mailto, timeout=timeout)
+
+
+def registros_para_df(registros: List[Dict[str, Any]], rotulos: Dict[str, str]) -> pd.DataFrame:
+    usados = {c: r for c, r in rotulos.items() if any(reg.get(c) not in (None, "") for reg in registros)
+              or c in ("titulo", "revista", "status")}
+    return pd.DataFrame([{r: reg.get(c) for c, r in usados.items()} for reg in registros],
+                        columns=list(usados.values()))
+
+
+def _valor_plano(valor: Any) -> Any:
+    if isinstance(valor, list) and all(not isinstance(v, (dict, list)) for v in valor):
+        return "; ".join(str(v) for v in valor)
+    if isinstance(valor, (dict, list)):
+        return json.dumps(valor, ensure_ascii=False)
+    return valor
+
+
+def todos_os_campos_df(registros: List[Dict[str, Any]]) -> pd.DataFrame:
+    """Todos os campos que a fonte devolveu (não só os principais), um por coluna."""
+    linhas = []
+    for reg in registros:
+        bruto = reg.get("_bruto")
+        if not bruto:
+            continue
+        plano = pd.json_normalize(bruto, sep=".").iloc[0].to_dict()
+        linhas.append({"fonte": reg.get("fonte", "Crossref"), **{k: _valor_plano(v) for k, v in plano.items()}})
+    return pd.DataFrame(linhas)
+
+
+def _para_excel(df: pd.DataFrame) -> pd.DataFrame:
+    # Uma célula do Excel aceita no máximo 32.767 caracteres.
+    return df.apply(lambda col: col.map(lambda v: v[:32000] + "…" if isinstance(v, str) and len(v) > 32000 else v))
+
+
+def render_downloads(df: pd.DataFrame, registros: List[Dict[str, Any]], prefixo: str,
+                     mailto: Optional[str], timeout: float) -> None:
+    completo = todos_os_campos_df(registros)
+    col1, col2, col3, col4 = st.columns(4)
+    col1.download_button("Baixar CSV", data=df.to_csv(index=False).encode("utf-8-sig"),
+                         file_name=f"{prefixo}.csv", mime="text/csv", use_container_width=True)
+    try:
+        buffer = io.BytesIO()
+        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+            _para_excel(df).to_excel(writer, index=False, sheet_name="Principais")
+            if not completo.empty:
+                _para_excel(completo).to_excel(writer, index=False, sheet_name="Todos os campos")
+        col2.download_button("Baixar Excel", data=buffer.getvalue(), file_name=f"{prefixo}.xlsx",
+                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             use_container_width=True,
+                             help="Duas abas: os campos principais e todos os campos que a fonte devolveu.")
+    except ImportError:
+        col2.caption("Instale openpyxl para exportar em Excel.")
+    col3.download_button("CSV com todos os campos", data=completo.to_csv(index=False).encode("utf-8-sig"),
+                         file_name=f"{prefixo}_todos_os_campos.csv", mime="text/csv",
+                         use_container_width=True, disabled=completo.empty)
+    col4.download_button("JSON bruto",
+                         data=json.dumps([r.get("_bruto") for r in registros if r.get("_bruto")],
+                                         ensure_ascii=False, indent=2),
+                         file_name=f"{prefixo}.json", mime="application/json", use_container_width=True)
+
+    dois = list(dict.fromkeys(r["doi"] for r in registros if r.get("doi")))
+    if dois and st.toggle("Gerar referências em BibTeX (.bib)", key=f"bib_{prefixo}",
+                          help="Uma consulta à Crossref por DOI; pode demorar com muitos resultados."):
+        with st.spinner("Gerando BibTeX..."):
+            bib = "\n\n".join(filter(None, (_bibtex_cached(d, mailto, timeout) for d in dois)))
+        if bib:
+            st.download_button("Baixar referências em BibTeX (.bib)", data=bib.encode("utf-8"),
+                               file_name=f"{prefixo}.bib", mime="application/x-bibtex", use_container_width=True)
+        else:
+            st.caption("A Crossref não devolveu BibTeX agora. Tente de novo em alguns segundos.")
+
+
+def render_ficha(registro: Dict[str, Any], rotulos: Dict[str, str], mailto: Optional[str], timeout: float) -> None:
+    """Mostra os metadados principais de uma obra, campo a campo, e o registro completo."""
     campos = {
         rotulo: registro.get(campo)
-        for campo, rotulo in ROTULOS_METADADOS.items()
+        for campo, rotulo in rotulos.items()
         if campo not in ("entrada", "tipo_entrada", "status") and registro.get(campo) not in (None, "")
     }
     st.dataframe(
@@ -920,29 +1009,43 @@ def render_ficha(registro: Dict[str, Any], mailto: Optional[str], timeout: float
         if bibtex:
             st.markdown("**Referência em BibTeX** (gerada pela Crossref)")
             st.code(bibtex, language="bibtex")
-    with st.expander("Ver registro bruto da fonte (JSON)"):
+    with st.expander("Ver todos os campos da fonte (JSON)"):
         st.json(registro.get("_bruto") or {})
 
 
-def render_metadata_tab(mailto: Optional[str], timeout: float) -> None:
-    """Aba de metadados: um ou vários DOIs/ISBNs, com Crossref e Open Library."""
+def render_obras(registros: List[Dict[str, Any]], prefixo: str, mailto: Optional[str], timeout: float,
+                 metricas: Optional[List[tuple]] = None) -> None:
+    if metricas:
+        for col, (rotulo, valor) in zip(st.columns(len(metricas)), metricas):
+            col.metric(rotulo, valor)
+    if not registros:
+        return
+    df = registros_para_df(registros, ROTULOS_METADADOS)
+    st.dataframe(df, use_container_width=True, hide_index=True)
+    render_downloads(df, registros, prefixo, mailto, timeout)
+
+    encontrados = [r for r in registros if r.get("_bruto")]
+    if encontrados:
+        st.subheader("Ficha de cada obra")
+        for r in encontrados[:50]:
+            partes = [r.get("titulo") or "Sem título", r.get("ano"), r.get("fonte"), r.get("entrada")]
+            with st.expander(" · ".join(str(p) for p in partes if p), expanded=len(encontrados) == 1):
+                render_ficha(r, ROTULOS_METADADOS, mailto, timeout)
+
+
+def _modo_identificadores(mailto: Optional[str], timeout: float) -> None:
     st.markdown(
         "Cole **um DOI ou ISBN por linha** (até 100). Aceita `10.xxxx/...`, links `https://doi.org/...`, "
         "ISBN-10 ou ISBN-13, com ou sem hífens."
     )
     with st.form("metadata_form"):
-        entradas_raw = st.text_area(
-            "DOIs e ISBNs",
-            value="10.1038/s41586-020-2649-2\n978-85-359-1484-9",
-            height=140,
-        )
+        entradas_raw = st.text_area("DOIs e ISBNs", value="10.1038/s41586-020-2649-2\n978-85-359-1484-9", height=140)
         usar_openlibrary = st.checkbox(
             "Se o ISBN não estiver na Crossref, buscar na Open Library",
             value=True,
             help="A Crossref só tem livros com DOI registrado. Muitos livros brasileiros estão só na Open Library.",
         )
         submit = st.form_submit_button("Buscar metadados", type="primary")
-
     if not submit:
         return
 
@@ -961,61 +1064,114 @@ def render_metadata_tab(mailto: Optional[str], timeout: float) -> None:
         progresso.progress(n / len(entradas), text=f"Consultando {n} de {len(entradas)}...")
     progresso.empty()
 
-    encontrados = [r for r in registros if r.get("status") == "Encontrado"]
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Identificadores", len(entradas))
-    col2.metric("Obras encontradas", len(encontrados))
-    col3.metric("Não encontrados / erros", len([r for r in registros if r.get("status") != "Encontrado"]))
+    ok = [r for r in registros if r.get("status") == "Encontrado"]
+    render_obras(registros, "metadados_doi_isbn", mailto, timeout, metricas=[
+        ("Identificadores", len(entradas)), ("Obras encontradas", len(ok)),
+        ("Não encontrados / erros", len(registros) - len(ok))])
 
-    df = registros_para_df(registros)
-    st.dataframe(df, use_container_width=True, hide_index=True)
 
-    col_csv, col_xlsx, col_json = st.columns(3)
-    col_csv.download_button(
-        "Baixar CSV",
-        data=df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="metadados_doi_isbn.csv",
-        mime="text/csv",
-        use_container_width=True,
+def _modo_titulo(mailto: Optional[str], timeout: float) -> None:
+    st.markdown(
+        "Busque pelo **título** de artigo, livro, capítulo, tese, dissertação ou trabalho em evento. "
+        "Os resultados vêm do mais ao menos parecido com o título digitado."
     )
-    buffer = io.BytesIO()
-    try:
-        df.to_excel(buffer, index=False, sheet_name="Metadados")
-        col_xlsx.download_button(
-            "Baixar Excel",
-            data=buffer.getvalue(),
-            file_name="metadados_doi_isbn.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+    with st.form("titulo_form"):
+        titulo = st.text_input("Título", placeholder="Ex.: Competência em informação")
+        col1, col2 = st.columns(2)
+        tipo = col1.selectbox("Tipo de obra", list(TIPOS_OBRA))
+        autor = col2.text_input("Autor (opcional)", placeholder="Sobrenome ajuda a achar")
+        col3, col4, col5 = st.columns(3)
+        ano_de = col3.number_input("Ano inicial (opcional)", min_value=0, max_value=2100, value=0, step=1,
+                                   help="0 = sem limite")
+        ano_ate = col4.number_input("Ano final (opcional)", min_value=0, max_value=2100, value=0, step=1,
+                                    help="0 = sem limite")
+        linhas = col5.slider("Resultados", min_value=5, max_value=50, value=10, step=5)
+        incluir_ol = st.checkbox(
+            "Incluir livros da Open Library",
+            value=False,
+            help="Para livros sem DOI. A Open Library não filtra por tipo nem por ano.",
         )
-    except ImportError:
-        col_xlsx.caption("Instale openpyxl para exportar em Excel.")
-    col_json.download_button(
-        "Baixar JSON bruto",
-        data=json.dumps([r.get("_bruto") for r in encontrados], ensure_ascii=False, indent=2),
-        file_name="metadados_doi_isbn.json",
-        mime="application/json",
-        use_container_width=True,
+        submit = st.form_submit_button("Buscar por título", type="primary")
+    st.caption(
+        "Teses e dissertações: a Crossref só tem as que receberam DOI (poucas no Brasil). "
+        "Para teses brasileiras, a BDTD e o Oasisbr têm cobertura maior."
     )
+    if not submit:
+        return
+    if len(titulo.strip()) < 3:
+        st.warning("Digite pelo menos 3 letras do título.")
+        return
+    try:
+        with st.spinner("Buscando..."):
+            registros = _titulo_cached(titulo.strip(), tipo, autor.strip() or None, int(ano_de) or None,
+                                       int(ano_ate) or None, int(linhas), incluir_ol, mailto, timeout)
+    except requests.RequestException as erro:
+        st.error(f"Não foi possível consultar agora ({erro.__class__.__name__}). Tente de novo em alguns segundos.")
+        return
+    if not registros:
+        st.info("Nada encontrado. Tente menos palavras, outro tipo de obra ou sem o filtro de ano.")
+        return
+    render_obras(registros, "metadados_titulo", mailto, timeout, metricas=[
+        ("Crossref", sum(r["fonte"] == "Crossref" for r in registros)),
+        ("Open Library", sum(r["fonte"] == "Open Library" for r in registros))])
 
-    dois = [r["doi"] for r in encontrados if r.get("doi")]
-    if dois:
-        bibtex_todos = "\n\n".join(filter(None, (_bibtex_cached(d, mailto, timeout) for d in dois)))
-        if bibtex_todos:
-            st.download_button(
-                "Baixar referências em BibTeX (.bib)",
-                data=bibtex_todos.encode("utf-8"),
-                file_name="referencias.bib",
-                mime="application/x-bibtex",
-                use_container_width=True,
-            )
 
-    if encontrados:
-        st.subheader("Ficha de cada obra")
-        for r in encontrados:
-            rotulo = f"{r.get('titulo') or 'Sem título'} · {r.get('fonte')} · {r.get('entrada')}"
-            with st.expander(rotulo, expanded=len(encontrados) == 1):
-                render_ficha(r, mailto, timeout)
+ROTULOS_REVISTA = {
+    "revista": "Revista",
+    "editora": "Editora",
+    "issn_impresso": "ISSN impresso",
+    "issn_eletronico": "ISSN eletrônico",
+    "assuntos": "Assuntos",
+    "total_dois": "DOIs registrados",
+    "anos": "Anos com DOI",
+    "com_resumo": "Artigos recentes com resumo",
+    "com_referencias": "Artigos recentes com referências",
+    "url_issn": "Portal ISSN",
+}
+
+
+def _modo_revista(mailto: Optional[str], timeout: float) -> None:
+    st.markdown(
+        "Busque o **nome do periódico**. Mostra editora, ISSN, quantos DOIs a revista tem na Crossref e a "
+        "cobertura de resumos e referências. Use os acentos como no nome da revista."
+    )
+    with st.form("revista_form"):
+        nome = st.text_input("Nome da revista", placeholder="Ex.: Perspectivas em Ciência da Informação")
+        linhas = st.slider("Resultados", min_value=5, max_value=50, value=10, step=5)
+        submit = st.form_submit_button("Buscar revista", type="primary")
+    if not submit:
+        return
+    if len(nome.strip()) < 3:
+        st.warning("Digite pelo menos 3 letras do nome.")
+        return
+    try:
+        with st.spinner("Buscando..."):
+            revistas = _revistas_cached(nome.strip(), int(linhas), mailto, timeout)
+    except requests.RequestException as erro:
+        st.error(f"Não foi possível consultar agora ({erro.__class__.__name__}). Tente de novo em alguns segundos.")
+        return
+    if not revistas:
+        st.info("Nenhuma revista encontrada. Confira os acentos ou tente parte do nome.")
+        return
+    df = registros_para_df(revistas, ROTULOS_REVISTA)
+    st.dataframe(df, use_container_width=True, hide_index=True,
+                 column_config={"Portal ISSN": st.column_config.LinkColumn("Portal ISSN")})
+    render_downloads(df, revistas, "metadados_revistas", mailto, timeout)
+    st.caption("Para analisar os artigos de uma revista, use a aba Busca por Query com o filtro `issn=XXXX-XXXX`.")
+    for r in revistas[:50]:
+        with st.expander(f"{r['revista']} · {r.get('editora') or ''}"):
+            render_ficha(r, ROTULOS_REVISTA, mailto, timeout)
+
+
+def render_metadata_tab(mailto: Optional[str], timeout: float) -> None:
+    """Aba de metadados: por DOI/ISBN, por título ou por nome da revista."""
+    modo = st.radio("Buscar por", ["DOI ou ISBN", "Título da obra", "Nome da revista"], horizontal=True)
+    if modo == "DOI ou ISBN":
+        _modo_identificadores(mailto, timeout)
+    elif modo == "Título da obra":
+        _modo_titulo(mailto, timeout)
+    else:
+        _modo_revista(mailto, timeout)
 
 
 def main() -> None:
@@ -1082,7 +1238,7 @@ def main() -> None:
             st.cache_data.clear()
             st.success("Cache limpo.")
 
-    query_tab, doi_tab = st.tabs(["Busca por Query", "Metadados por DOI ou ISBN"])
+    query_tab, doi_tab = st.tabs(["Busca por Query", "Metadados (DOI, ISBN, título ou revista)"])
 
     with query_tab:
         with st.form("query_form"):
