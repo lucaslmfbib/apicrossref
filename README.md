@@ -67,7 +67,7 @@ streamlit run streamlit_app.py
 
 A interface permite:
 - busca por query;
-- metadados completos por DOI, ISBN, título da obra ou nome da revista (Crossref + Open Library), com exportação de todos os campos;
+- metadados completos por DOI, ISBN, título da obra ou nome da revista (Crossref + Open Library), com exportação de todos os campos, MARC 21 (Koha) e Dublin Core;
 - coleta multipágina para retornar mais resultados;
 - escolha da estratégia de paginação (`cursor` recomendado para volume alto, ou `offset`);
 - filtros no formato `key=value`;
@@ -108,7 +108,25 @@ número de DOIs, anos com DOI e cobertura de resumos e referências. Use os acen
 o Excel tem as abas "Principais" e "Todos os campos" (inclusive a lista de referências), e há um CSV com todos
 os campos e o JSON bruto.
 
-A lógica fica em `metadata_lookup.py`. A Crossref às vezes responde 429 (limite de consultas);
+**Exportar para catálogo (MARC 21 e Dublin Core)**: nos resultados e na ficha de cada obra.
+
+| Formato | Para quê |
+|---|---|
+| MARC 21 (`.mrc`, ISO 2709, UTF-8) | Importar no **Koha**: Ferramentas → Preparar registros MARC para importação → Gerenciar registros preparados |
+| MARCXML (`.xml`) | Também aceito pelo Koha e por outros sistemas |
+| MARC texto (`.mrk`) | Formato do MarcEdit: ler, conferir, copiar ou converter |
+| Dublin Core XML (`oai_dc`) | Repositórios (DSpace, OAI-PMH) |
+| Dublin Core texto | Copiar e colar (`dc.title: ...`) |
+
+Mapeamento MARC: 020 (ISBN), 024 7_ (DOI), 100/700 (autores invertidos, organizadores com `$e organizador`),
+245 (título, subtítulo e responsabilidade, com `[et al.]` acima de 3 autores), 250, 264 _1, 300 (livros),
+336/337/338, 502 (teses), 520 (resumo), 536 (financiadores), 540 (licença), 546 (idioma),
+588 (fonte e data da consulta), 653 (assuntos não controlados), 773 (periódico ou livro de origem, com
+volume, fascículo, páginas e ISSN) e 856 (link). Os registros saem em nível mínimo (Leader/17 = 7) e sem
+pontuação ISBD (Leader/18 = c): **revise antes de incorporar ao acervo**, principalmente pontos de acesso,
+assuntos controlados e os nomes da Open Library, que são invertidos automaticamente.
+
+A lógica fica em `metadata_lookup.py`; a conversão, em `catalog_export.py` (usa a biblioteca `pymarc`). A Crossref às vezes responde 429 (limite de consultas);
 o app tenta de novo algumas vezes, e preencher o `mailto` na barra lateral ajuda.
 
 Para análise maior, use por exemplo:

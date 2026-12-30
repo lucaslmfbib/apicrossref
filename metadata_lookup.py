@@ -121,7 +121,10 @@ def _limpar_resumo(texto: Optional[str]) -> Optional[str]:
     """Remove as marcações JATS (<jats:p> etc.) que a Crossref usa nos resumos."""
     if not texto:
         return None
-    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", texto)).split()) or None
+    limpo = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", texto)).split())
+    # A Crossref costuma trazer o título da seção ("Abstract", "Resumo") colado ao texto.
+    limpo = re.sub(r"^(abstract|resumo|resumen|summary)\s*[:.]?\s+", "", limpo, flags=re.IGNORECASE)
+    return limpo or None
 
 
 def flatten_crossref(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -152,7 +155,7 @@ def flatten_crossref(item: Dict[str, Any]) -> Dict[str, Any]:
         "idioma": item.get("language"),
         "assuntos": "; ".join(item.get("subject") or []) or None,
         "resumo": _limpar_resumo(item.get("abstract")),
-        "licenca": "; ".join(lic.get("URL", "") for lic in item.get("license") or []) or None,
+        "licenca": "; ".join(dict.fromkeys(lic.get("URL", "") for lic in item.get("license") or [] if lic.get("URL"))) or None,
         "financiadores": "; ".join(f.get("name", "") for f in item.get("funder") or []) or None,
         "citacoes": item.get("is-referenced-by-count"),
         "referencias": item.get("references-count", item.get("reference-count")),

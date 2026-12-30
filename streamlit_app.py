@@ -14,6 +14,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
+from catalog_export import dublin_core_texto, dublin_core_xml, marc_iso2709, marc_texto, marcxml
 from crossref_client import get_works, normalize_item
 from metadata_lookup import (
     TIPOS_OBRA,
@@ -954,8 +955,36 @@ def _para_excel(df: pd.DataFrame) -> pd.DataFrame:
     return df.apply(lambda col: col.map(lambda v: v[:32000] + "…" if isinstance(v, str) and len(v) > 32000 else v))
 
 
+def render_exportacao_catalogo(registros: List[Dict[str, Any]], prefixo: str) -> None:
+    """MARC 21 (Koha, MarcEdit) e Dublin Core das obras encontradas."""
+    obras = [r for r in registros if r.get("_bruto") and r.get("titulo")]
+    if not obras:
+        return
+    st.markdown("**Exportar para catálogo** (MARC 21 e Dublin Core)")
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.download_button("MARC 21 (.mrc)", data=marc_iso2709(obras), file_name=f"{prefixo}.mrc",
+                         mime="application/marc", use_container_width=True,
+                         help="Para o Koha: Ferramentas → Preparar registros MARC para importação.")
+    col2.download_button("MARCXML (.xml)", data=marcxml(obras), file_name=f"{prefixo}_marcxml.xml",
+                         mime="application/xml", use_container_width=True,
+                         help="Também aceito pelo Koha (formato MARCXML).")
+    col3.download_button("MARC texto (.mrk)", data=marc_texto(obras).encode("utf-8"),
+                         file_name=f"{prefixo}.mrk", mime="text/plain", use_container_width=True,
+                         help="Formato do MarcEdit, legível; dá para conferir ou converter.")
+    col4.download_button("Dublin Core (XML)", data=dublin_core_xml(obras).encode("utf-8"),
+                         file_name=f"{prefixo}_dublin_core.xml", mime="application/xml", use_container_width=True,
+                         help="Registros oai_dc (repositórios, DSpace, OAI-PMH).")
+    col5.download_button("Dublin Core (texto)", data=dublin_core_texto(obras).encode("utf-8"),
+                         file_name=f"{prefixo}_dublin_core.txt", mime="text/plain", use_container_width=True)
+    st.caption(
+        "Registros em nível mínimo e sem pontuação ISBD: revise antes de incorporar ao acervo "
+        "(pontos de acesso, assuntos controlados, nomes invertidos automaticamente). "
+        "A ficha de cada obra, abaixo, mostra o MARC e o Dublin Core prontos para copiar."
+    )
+
+
 def render_downloads(df: pd.DataFrame, registros: List[Dict[str, Any]], prefixo: str,
-                     mailto: Optional[str], timeout: float) -> None:
+                     mailto: Optional[str], timeout: float, catalogo: bool = True) -> None:
     completo = todos_os_campos_df(registros)
     col1, col2, col3, col4 = st.columns(4)
     col1.download_button("Baixar CSV", data=df.to_csv(index=False).encode("utf-8-sig"),
@@ -980,6 +1009,9 @@ def render_downloads(df: pd.DataFrame, registros: List[Dict[str, Any]], prefixo:
                                          ensure_ascii=False, indent=2),
                          file_name=f"{prefixo}.json", mime="application/json", use_container_width=True)
 
+    if catalogo:
+        render_exportacao_catalogo(registros, prefixo)
+
     dois = list(dict.fromkeys(r["doi"] for r in registros if r.get("doi")))
     if dois and st.toggle("Gerar referências em BibTeX (.bib)", key=f"bib_{prefixo}",
                           help="Uma consulta à Crossref por DOI; pode demorar com muitos resultados."):
@@ -992,25 +1024,39 @@ def render_downloads(df: pd.DataFrame, registros: List[Dict[str, Any]], prefixo:
             st.caption("A Crossref não devolveu BibTeX agora. Tente de novo em alguns segundos.")
 
 
-def render_ficha(registro: Dict[str, Any], rotulos: Dict[str, str], mailto: Optional[str], timeout: float) -> None:
-    """Mostra os metadados principais de uma obra, campo a campo, e o registro completo."""
+def render_ficha(registro: Dict[str, Any], rotulos: Dict[str, str], mailto: Optional[str], timeout: float,
+                 catalogo: bool = True) -> None:
+    """Mostra os metadados de uma obra: campos principais, MARC 21, Dublin Core, BibTeX e JSON."""
     campos = {
         rotulo: registro.get(campo)
         for campo, rotulo in rotulos.items()
         if campo not in ("entrada", "tipo_entrada", "status") and registro.get(campo) not in (None, "")
     }
-    st.dataframe(
-        pd.DataFrame({"Campo": list(campos), "Valor": [str(v) for v in campos.values()]}),
-        use_container_width=True,
-        hide_index=True,
-    )
-    if registro.get("doi"):
-        bibtex = _bibtex_cached(registro["doi"], mailto, timeout)
-        if bibtex:
-            st.markdown("**Referência em BibTeX** (gerada pela Crossref)")
-            st.code(bibtex, language="bibtex")
-    with st.expander("Ver todos os campos da fonte (JSON)"):
-        st.json(registro.get("_bruto") or {})
+    nomes = ["Campos"] + (["MARC 21", "Dublin Core"] if catalogo else []) + (["BibTeX"] if registro.get("doi") else []) + ["JSON completo"]
+    abas = dict(zip(nomes, st.tabs(nomes)))
+    with abas["Campos"]:
+        st.dataframe(
+            pd.DataFrame({"Campo": list(campos), "Valor": [str(v) for v in campos.values()]}),
+            use_container_width=True,
+            hide_index=True,
+        )
+    if catalogo:
+        with abas["MARC 21"]:
+            st.caption("Formato do MarcEdit. Use o botão de copiar no canto do quadro.")
+            st.code(marc_texto([registro]), language=None)
+        with abas["Dublin Core"]:
+            st.code(dublin_core_texto([registro]), language=None)
+            with st.expander("Ver em XML (oai_dc)"):
+                st.code(dublin_core_xml([registro]), language="xml")
+    if "BibTeX" in abas:
+        with abas["BibTeX"]:
+            bibtex = _bibtex_cached(registro["doi"], mailto, timeout)
+            if bibtex:
+                st.code(bibtex, language="bibtex")
+            else:
+                st.caption("A Crossref não devolveu BibTeX agora. Tente de novo em alguns segundos.")
+    with abas["JSON completo"]:
+        st.json(registro.get("_bruto") or {}, expanded=False)
 
 
 def render_obras(registros: List[Dict[str, Any]], prefixo: str, mailto: Optional[str], timeout: float,
@@ -1156,11 +1202,11 @@ def _modo_revista(mailto: Optional[str], timeout: float) -> None:
     df = registros_para_df(revistas, ROTULOS_REVISTA)
     st.dataframe(df, use_container_width=True, hide_index=True,
                  column_config={"Portal ISSN": st.column_config.LinkColumn("Portal ISSN")})
-    render_downloads(df, revistas, "metadados_revistas", mailto, timeout)
+    render_downloads(df, revistas, "metadados_revistas", mailto, timeout, catalogo=False)
     st.caption("Para analisar os artigos de uma revista, use a aba Busca por Query com o filtro `issn=XXXX-XXXX`.")
     for r in revistas[:50]:
         with st.expander(f"{r['revista']} · {r.get('editora') or ''}"):
-            render_ficha(r, ROTULOS_REVISTA, mailto, timeout)
+            render_ficha(r, ROTULOS_REVISTA, mailto, timeout, catalogo=False)
 
 
 def render_metadata_tab(mailto: Optional[str], timeout: float) -> None:
