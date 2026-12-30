@@ -68,6 +68,7 @@ streamlit run streamlit_app.py
 A interface permite:
 - busca por query;
 - metadados completos por DOI, ISBN, título da obra ou nome da revista (Crossref + Open Library), com exportação de todos os campos, MARC 21 (Koha) e Dublin Core;
+- análise bibliométrica em todas as buscas: citações, índice h, Lotka, Bradford, palavras frequentes, assuntos e redes de coautoria e coocorrência;
 - coleta multipágina para retornar mais resultados;
 - escolha da estratégia de paginação (`cursor` recomendado para volume alto, ou `offset`);
 - filtros no formato `key=value`;
@@ -125,6 +126,25 @@ Mapeamento MARC: 020 (ISBN), 024 7_ (DOI), 100/700 (autores invertidos, organiza
 volume, fascículo, páginas e ISSN) e 856 (link). Os registros saem em nível mínimo (Leader/17 = 7) e sem
 pontuação ISBD (Leader/18 = c): **revise antes de incorporar ao acervo**, principalmente pontos de acesso,
 assuntos controlados e os nomes da Open Library, que são invertidos automaticamente.
+
+### Análise bibliométrica (em todas as buscas)
+
+A aba **Busca por Query** e as buscas por DOI/ISBN e por título mostram um painel de análise
+(a partir de 2 obras), calculado em `bibliometric.py`:
+
+- **Indicadores**: obras, período, autores únicos, autores por obra, coautoria, citações (total, média, mediana,
+  máxima, obras sem citação), índice h do conjunto, % com resumo, % com licença Creative Commons e média de referências.
+- **Produção e citações**: obras por ano, citações por ano de publicação, obras mais citadas, tipos e idiomas.
+- **Autores**: mais produtivos, mais citados e a distribuição de produtividade comparada à **Lei de Lotka**.
+- **Periódicos e editoras**: mais frequentes e as zonas da **Lei de Bradford** (núcleo de periódicos).
+- **Palavras e assuntos**: palavras e expressões de duas palavras mais frequentes em títulos e resumos
+  (sem palavras vazias em português, inglês e espanhol e sem os termos da própria busca) e assuntos.
+- **Redes**: coautoria, coocorrência de palavras e de assuntos (Graphviz, sem dependências extras).
+- **Download**: Excel com uma aba por indicador, para usar em artigos e relatórios.
+
+Citações = `is-referenced-by-count` da Crossref (citações entre obras com DOI). A Crossref não fornece dados de uso
+(acessos ou downloads). A busca de revistas mostra um gráfico comparando os DOIs registrados.
+Os resultados ficam guardados na sessão, então mexer nos controles do painel não apaga a busca.
 
 A lógica fica em `metadata_lookup.py`; a conversão, em `catalog_export.py` (usa a biblioteca `pymarc`). A Crossref às vezes responde 429 (limite de consultas);
 o app tenta de novo algumas vezes, e preencher o `mailto` na barra lateral ajuda.

@@ -13,15 +13,13 @@ from __future__ import annotations
 
 import html
 import re
-import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-from crossref_client import WORKS_API_URL, build_headers
+from crossref_client import WORKS_API_URL, build_headers, get_com_retry
 
 OPENLIBRARY_URL = "https://openlibrary.org/api/books"
-MAX_TENTATIVAS = 4
 
 _DOI_RE = re.compile(r"10\.\d{4,9}/\S+", re.IGNORECASE)
 
@@ -89,13 +87,7 @@ def identificar(texto: str) -> Tuple[str, Optional[str]]:
 def _get(url: str, *, params: Optional[Dict[str, Any]] = None, headers: Optional[Dict[str, str]] = None,
          timeout: float = 20.0) -> requests.Response:
     """GET com nova tentativa quando a API responde 429 (limite de requisições)."""
-    for tentativa in range(MAX_TENTATIVAS):
-        resp = requests.get(url, params=params, headers=headers, timeout=timeout)
-        if resp.status_code != 429 or tentativa == MAX_TENTATIVAS - 1:
-            return resp
-        espera = resp.headers.get("Retry-After", "")
-        time.sleep(min(float(espera) if espera.replace(".", "", 1).isdigit() else 2 ** tentativa, 10))
-    return resp
+    return get_com_retry(url, params=params, headers=headers, timeout=timeout)
 
 
 # ------------------------------------------------------------- Crossref ---
@@ -127,6 +119,11 @@ def _limpar_resumo(texto: Optional[str]) -> Optional[str]:
     return limpo or None
 
 
+def _txt(valores: Optional[List[str]]) -> Optional[str]:
+    """Junta uma lista da Crossref e desfaz entidades HTML ("&amp;" → "&")."""
+    return "; ".join(" ".join(html.unescape(v).split()) for v in valores or [] if v) or None
+
+
 def flatten_crossref(item: Dict[str, Any]) -> Dict[str, Any]:
     """Metadados completos de um registro Crossref, um valor por campo."""
     isbns = item.get("ISBN") or [
@@ -135,19 +132,19 @@ def flatten_crossref(item: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "fonte": "Crossref",
         "doi": item.get("DOI"),
-        "titulo": "; ".join(item.get("title") or []) or None,
-        "subtitulo": "; ".join(item.get("subtitle") or []) or None,
+        "titulo": _txt(item.get("title")),
+        "subtitulo": _txt(item.get("subtitle")),
         "tipo": item.get("type"),
         "autores": _pessoas(item.get("author")) or None,
         "editores": _pessoas(item.get("editor")) or None,
         "ano": (_data_crossref(item, "issued", "published", "approved") or "")[:4] or None,
         "data_publicacao": _data_crossref(item, "published-print", "published-online", "issued", "approved"),
-        "periodico_ou_livro": "; ".join(item.get("container-title") or []) or None,
+        "periodico_ou_livro": _txt(item.get("container-title")),
         "volume": item.get("volume"),
         "fasciculo": item.get("issue"),
         "paginas": item.get("page"),
         "edicao": item.get("edition-number"),
-        "editora": item.get("publisher"),
+        "editora": html.unescape(item["publisher"]) if item.get("publisher") else None,
         "local": item.get("publisher-location"),
         "instituicao": "; ".join(i.get("name", "") for i in item.get("institution") or []) or None,
         "issn": "; ".join(item.get("ISSN") or []) or None,

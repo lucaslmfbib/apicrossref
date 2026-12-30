@@ -8,6 +8,7 @@ import csv
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -41,6 +42,26 @@ def parse_key_value(items: List[str], label: str) -> Dict[str, str]:
     return parsed
 
 
+MAX_TENTATIVAS = 4
+
+
+def get_com_retry(url: str, **kwargs: Any) -> requests.Response:
+    """requests.get com novas tentativas quando a API responde 429 (limite de consultas),
+    esperando o Retry-After ou 1, 2, 4 segundos."""
+    for tentativa in range(MAX_TENTATIVAS):
+        response = requests.get(url, **kwargs)
+        if response.status_code != 429 or tentativa == MAX_TENTATIVAS - 1:
+            return response
+        espera = response.headers.get("Retry-After", "")
+        try:
+            segundos = float(espera)
+        except ValueError:
+            segundos = 2 ** tentativa
+        LOGGER.warning("API respondeu 429; nova tentativa em %.0fs", segundos)
+        time.sleep(min(segundos, 10))
+    return response
+
+
 def build_headers(mailto: Optional[str]) -> Dict[str, str]:
     if mailto:
         return {"User-Agent": f"CrossrefStudy/1.0 (mailto:{mailto})"}
@@ -59,7 +80,7 @@ def get_works(
     if filters:
         query_params["filter"] = filters_to_param(filters)
 
-    response = requests.get(
+    response = get_com_retry(
         WORKS_API_URL,
         params=query_params,
         headers=build_headers(mailto),
@@ -84,7 +105,7 @@ def get_by_doi(
     mailto: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Consulta metadados de um DOI em /works/{doi}."""
-    response = requests.get(
+    response = get_com_retry(
         f"{WORKS_API_URL}/{doi}",
         headers=build_headers(mailto),
         timeout=timeout,

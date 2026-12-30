@@ -5,19 +5,24 @@ from __future__ import annotations
 
 from collections import Counter
 import csv
+import html
 import io
 import json
 import re
 from typing import Any, Dict, List, Optional
 
+import altair as alt
 import pandas as pd
 import requests
 import streamlit as st
+
+import bibliometric as bib
 
 from catalog_export import dublin_core_texto, dublin_core_xml, marc_iso2709, marc_texto, marcxml
 from crossref_client import get_works, normalize_item
 from metadata_lookup import (
     TIPOS_OBRA,
+    flatten_crossref,
     buscar_metadados,
     crossref_bibtex,
     crossref_por_titulo,
@@ -29,7 +34,7 @@ WORKS_ENDPOINT = "https://api.crossref.org/works"
 DOCS_URL = "https://api.crossref.org"
 DEFAULT_SELECT = (
     "DOI,title,issued,type,publisher,container-title,author,"
-    "references-count,is-referenced-by-count,subject"
+    "references-count,is-referenced-by-count,subject,abstract,license"
 )
 DEFAULT_FILTERS = "type=journal-article\nhas-references=true"
 
@@ -255,7 +260,7 @@ def get_authors(item: Dict[str, Any]) -> List[str]:
 def get_title(item: Dict[str, Any]) -> str:
     """Extrai o primeiro título do registro."""
     titles = item.get("title", []) or []
-    return titles[0] if titles else ""
+    return html.unescape(titles[0]) if titles else ""
 
 
 def tokenize_title(title: str) -> List[str]:
@@ -329,7 +334,7 @@ def get_publisher_distribution(items: List[Dict[str, Any]], top_n: int) -> pd.Da
     for item in items:
         publisher = item.get("publisher")
         if isinstance(publisher, str) and publisher.strip():
-            counter[publisher.strip()] += 1
+            counter[html.unescape(publisher.strip())] += 1
     return counter_to_df(counter, "editora", "quantidade", top_n)
 
 
@@ -339,7 +344,7 @@ def get_journal_distribution(items: List[Dict[str, Any]], top_n: int) -> pd.Data
     for item in items:
         container_titles = item.get("container-title", []) or []
         if container_titles:
-            journal = container_titles[0].strip()
+            journal = html.unescape(container_titles[0].strip())
             if journal:
                 counter[journal] += 1
     return counter_to_df(counter, "periodico", "quantidade", top_n)
@@ -781,6 +786,9 @@ def render_query_results(
         else:
             st.info("Sem dados de periódico para análise.")
 
+    st.subheader("Análise bibliométrica")
+    render_analise_bibliometrica([flatten_crossref(item) for item in items], chave="query", busca=query)
+
     st.subheader("Resultados detalhados")
     if not normalized_df.empty:
         if len(normalized_df) > table_preview_rows:
@@ -858,6 +866,202 @@ def render_query_results(
             st.caption(f"Parquet indisponível: {parquet_error}")
 
     render_api_details(js=js, status=status, query_params=params, filters=filters, timeout=timeout)
+
+
+# ------------------------------------------------------ Análise bibliométrica --
+COR_GRAFICO = "#2e7d5b"
+
+
+def _barras(df: pd.DataFrame, categoria: str, valor: str, altura_linha: int = 22) -> None:
+    if df.empty:
+        st.caption("Sem dados suficientes.")
+        return
+    grafico = (
+        alt.Chart(df)
+        .mark_bar(color=COR_GRAFICO, cornerRadiusEnd=3)
+        .encode(
+            x=alt.X(f"{valor}:Q", title=valor),
+            y=alt.Y(f"{categoria}:N", sort="-x", title=None, axis=alt.Axis(labelLimit=260)),
+            tooltip=list(df.columns),
+        )
+        .properties(height=max(120, altura_linha * len(df) + 20))
+    )
+    st.altair_chart(grafico, use_container_width=True)
+
+
+def _metrica(col, rotulo: str, valor: Any, ajuda: Optional[str] = None) -> None:
+    col.metric(rotulo, "-" if valor is None else valor, help=ajuda)
+
+
+def _excel_analise(abas: Dict[str, pd.DataFrame]) -> Optional[bytes]:
+    try:
+        buffer = io.BytesIO()
+        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+            for nome, df in abas.items():
+                if df is not None and not df.empty:
+                    df.to_excel(writer, index=False, sheet_name=nome[:31])
+        return buffer.getvalue()
+    except ImportError:
+        return None
+
+
+def render_analise_bibliometrica(registros: List[Dict[str, Any]], chave: str, busca: Optional[str] = None) -> None:
+    """Painel bibliométrico comum a todas as buscas: indicadores, citações, autores, periódicos,
+    palavras, assuntos e redes. Recebe registros planos (flatten_crossref / Open Library)."""
+    obras = bib.obras(registros)
+    if len(obras) < 2:
+        st.caption("A análise bibliométrica aparece quando a busca encontra 2 obras ou mais.")
+        return
+
+    ind = bib.indicadores(obras)
+    anos_df = bib.por_ano(obras)
+    citadas_df = bib.mais_citadas(obras)
+    autores_df = bib.citacoes_por_autor(obras)
+    lotka_df = bib.lotka(obras)
+    bradford_df = bib.bradford(obras)
+    excluir = bib.termos_da_busca(busca)
+    palavras_df, expressoes_df = bib.palavras_frequentes(obras, excluir=excluir)
+    assuntos_df = bib.contagem(obras, "assuntos", rotulo="assunto")
+    tipos_df = bib.contagem(obras, "tipo", rotulo="tipo")
+    periodicos_df = bib.contagem(obras, "periodico_ou_livro", rotulo="periódico ou livro")
+    editoras_df = bib.contagem(obras, "editora", rotulo="editora")
+    idiomas_df = bib.contagem(obras, "idioma", rotulo="idioma")
+
+    if ind["ano_min"]:
+        st.markdown(f"Período das obras: **{ind['ano_min']} a {ind['ano_max']}** · "
+                    f"{ind['com_doi']} de {ind['obras']} com DOI · "
+                    f"{ind['obras_em_coautoria']} em coautoria"
+                    + (f" · média de {ind['referencias_media']} referências por obra" if ind["referencias_media"] else ""))
+    c = st.columns(6)
+    _metrica(c[0], "Obras", ind["obras"])
+    _metrica(c[1], "Autores únicos", ind["autores_unicos"])
+    _metrica(c[2], "Citações", ind["citacoes_total"], "Soma de is-referenced-by-count (Crossref).")
+    _metrica(c[3], "Índice h", ind["indice_h"], "Índice h do conjunto: h obras têm pelo menos h citações cada.")
+    _metrica(c[4], "Média de citações", ind["citacoes_media"])
+    _metrica(c[5], "Mediana", ind["citacoes_mediana"], "Mediana de citações por obra.")
+    c = st.columns(6)
+    _metrica(c[0], "Mais citada", ind["citacoes_max"], "Citações da obra mais citada.")
+    _metrica(c[1], "Sem citação", ind["obras_sem_citacao"], "Obras com 0 citações na Crossref.")
+    _metrica(c[2], "Autores por obra", ind["autores_por_obra"])
+    _metrica(c[3], "Com resumo", f"{ind['pct_resumo']}%")
+    _metrica(c[4], "Licença CC", f"{ind['pct_licenca_aberta']}%", "Obras com licença Creative Commons.")
+    st.caption(
+        "Citações = citações recebidas registradas na Crossref (entre obras com DOI); costumam ser menores que no "
+        "Google Acadêmico ou na Scopus. A Crossref não fornece dados de uso (acessos ou downloads). "
+        "Registros da Open Library não têm citações."
+    )
+
+    abas = st.tabs(["Produção e citações", "Autores", "Periódicos e editoras", "Palavras e assuntos", "Redes"])
+
+    with abas[0]:
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**Obras por ano**")
+            if not anos_df.empty:
+                st.altair_chart(alt.Chart(anos_df).mark_bar(color=COR_GRAFICO).encode(
+                    x=alt.X("ano:O", title=None), y=alt.Y("obras:Q"), tooltip=["ano", "obras", "citacoes"]
+                ).properties(height=260), use_container_width=True)
+        with col2:
+            st.markdown("**Citações recebidas, por ano de publicação**")
+            if not anos_df.empty and anos_df["citacoes"].sum() > 0:
+                st.altair_chart(alt.Chart(anos_df).mark_line(point=True, color=COR_GRAFICO).encode(
+                    x=alt.X("ano:O", title=None), y=alt.Y("citacoes:Q", title="citações"),
+                    tooltip=["ano", "obras", "citacoes"]
+                ).properties(height=260), use_container_width=True)
+            else:
+                st.caption("Sem dados de citação.")
+        st.markdown("**Obras mais citadas**")
+        if not citadas_df.empty:
+            st.dataframe(citadas_df, use_container_width=True, hide_index=True)
+        else:
+            st.caption("Nenhuma obra com citações registradas.")
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**Tipos de documento**")
+            _barras(tipos_df, "tipo", "obras")
+        with col2:
+            st.markdown("**Idiomas**")
+            _barras(idiomas_df, "idioma", "obras")
+
+    with abas[1]:
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**Autores mais produtivos**")
+            _barras(autores_df.sort_values("obras", ascending=False).head(15)[["autor", "obras"]], "autor", "obras")
+        with col2:
+            st.markdown("**Autores mais citados (soma das citações das obras)**")
+            _barras(autores_df.head(15)[["autor", "citações"]], "autor", "citações")
+        st.markdown("**Produtividade dos autores (Lei de Lotka)**")
+        st.caption("Pela Lei de Lotka, o número de autores com n obras cai em proporção a 1/n²: "
+                   "muitos autores com 1 obra e poucos muito produtivos.")
+        st.dataframe(lotka_df, use_container_width=True, hide_index=True)
+
+    with abas[2]:
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**Periódicos ou livros mais frequentes**")
+            _barras(periodicos_df, "periódico ou livro", "obras")
+        with col2:
+            st.markdown("**Editoras mais frequentes**")
+            _barras(editoras_df, "editora", "obras")
+        st.markdown("**Núcleo de periódicos (Lei de Bradford)**")
+        st.caption("Os periódicos são ordenados pelo número de artigos e divididos em 3 zonas com cerca de 1/3 "
+                   "dos artigos cada. A zona 1 reúne o núcleo: poucos periódicos que concentram muitos artigos.")
+        if not bradford_df.empty:
+            st.dataframe(bradford_df, use_container_width=True, hide_index=True)
+        else:
+            st.caption("Sem artigos de periódico na busca.")
+
+    with abas[3]:
+        st.caption("Contagem de obras em que cada termo aparece no título ou no resumo, sem palavras vazias "
+                   "(artigos, preposições e termos genéricos como 'estudo' e 'análise')"
+                   + (f" e sem os termos da busca ({', '.join(excluir)}), que aparecem em quase todas." if excluir else "."))
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("**Palavras mais frequentes**")
+            _barras(palavras_df, "palavra", "obras")
+        with col2:
+            st.markdown("**Expressões de duas palavras**")
+            _barras(expressoes_df, "expressão", "obras")
+        st.markdown("**Assuntos**")
+        if not assuntos_df.empty:
+            _barras(assuntos_df, "assunto", "obras")
+        else:
+            st.caption("As obras não trazem assuntos (a Crossref raramente informa; a Open Library informa para livros). "
+                       "Use as palavras frequentes acima.")
+
+    with abas[4]:
+        st.caption("Cada círculo é um autor ou termo (maior = mais obras); cada linha liga quem aparece junto "
+                   "na mesma obra (mais grossa = mais vezes). Passe o mouse para ver os números.")
+        tipo_rede = st.radio("Rede", ["Coautoria", "Coocorrência de palavras", "Coocorrência de assuntos"],
+                             horizontal=True, key=f"rede_{chave}")
+        max_nos = st.slider("Nós no grafo", 10, 60, 30, 5, key=f"nos_{chave}")
+        if tipo_rede == "Coautoria":
+            nos, arestas = bib.rede_coautoria(obras, max_nos)
+        elif tipo_rede == "Coocorrência de palavras":
+            nos, arestas = bib.rede_coocorrencia(obras, "palavras", max_nos, excluir=excluir)
+        else:
+            nos, arestas = bib.rede_coocorrencia(obras, "assuntos", max_nos)
+        if nos:
+            st.graphviz_chart(bib.rede_para_dot(nos, arestas), use_container_width=True)
+            st.markdown("**Ligações mais fortes**")
+            st.dataframe(bib.tabela_arestas(arestas, nos), use_container_width=True, hide_index=True)
+        else:
+            st.caption("Não há ligações suficientes para desenhar esta rede (por exemplo, obras de um só autor "
+                       "ou sem assuntos). Tente outra rede ou uma busca com mais resultados.")
+
+    planilha = _excel_analise({
+        "Indicadores": pd.DataFrame([{"indicador": k, "valor": v} for k, v in ind.items()]),
+        "Por ano": anos_df, "Mais citadas": citadas_df, "Autores": autores_df, "Lotka": lotka_df,
+        "Bradford": bradford_df, "Periódicos": periodicos_df, "Editoras": editoras_df, "Tipos": tipos_df,
+        "Palavras": palavras_df, "Expressões": expressoes_df, "Assuntos": assuntos_df,
+        "Coautoria": bib.tabela_arestas(*reversed(bib.rede_coautoria(obras, 60)), n=200),
+    })
+    if planilha:
+        st.download_button("Baixar a análise completa (Excel, uma aba por indicador)", data=planilha,
+                           file_name=f"analise_bibliometrica_{chave}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           use_container_width=True, key=f"xlsx_analise_{chave}")
 
 
 MAX_IDENTIFICADORES = 100
@@ -1059,8 +1263,8 @@ def render_ficha(registro: Dict[str, Any], rotulos: Dict[str, str], mailto: Opti
         st.json(registro.get("_bruto") or {}, expanded=False)
 
 
-def render_obras(registros: List[Dict[str, Any]], prefixo: str, mailto: Optional[str], timeout: float,
-                 metricas: Optional[List[tuple]] = None) -> None:
+def render_obras(registros: List[Dict[str, Any]], prefixo: str, mailto: Optional[str] = None, timeout: float = 20.0,
+                 metricas: Optional[List[tuple]] = None, busca: Optional[str] = None) -> None:
     if metricas:
         for col, (rotulo, valor) in zip(st.columns(len(metricas)), metricas):
             col.metric(rotulo, valor)
@@ -1069,6 +1273,10 @@ def render_obras(registros: List[Dict[str, Any]], prefixo: str, mailto: Optional
     df = registros_para_df(registros, ROTULOS_METADADOS)
     st.dataframe(df, use_container_width=True, hide_index=True)
     render_downloads(df, registros, prefixo, mailto, timeout)
+
+    if len(bib.obras(registros)) >= 2:
+        st.subheader("Análise bibliométrica")
+        render_analise_bibliometrica(registros, chave=prefixo, busca=busca)
 
     encontrados = [r for r in registros if r.get("_bruto")]
     if encontrados:
@@ -1093,7 +1301,10 @@ def _modo_identificadores(mailto: Optional[str], timeout: float) -> None:
         )
         submit = st.form_submit_button("Buscar metadados", type="primary")
     if not submit:
+        if "res_ids" in st.session_state:
+            render_obras(**st.session_state["res_ids"], mailto=mailto, timeout=timeout)
         return
+    st.session_state.pop("res_ids", None)
 
     entradas = list(dict.fromkeys(l.strip() for l in entradas_raw.splitlines() if l.strip()))
     if not entradas:
@@ -1111,9 +1322,10 @@ def _modo_identificadores(mailto: Optional[str], timeout: float) -> None:
     progresso.empty()
 
     ok = [r for r in registros if r.get("status") == "Encontrado"]
-    render_obras(registros, "metadados_doi_isbn", mailto, timeout, metricas=[
+    st.session_state["res_ids"] = dict(registros=registros, prefixo="metadados_doi_isbn", metricas=[
         ("Identificadores", len(entradas)), ("Obras encontradas", len(ok)),
         ("Não encontrados / erros", len(registros) - len(ok))])
+    render_obras(**st.session_state["res_ids"], mailto=mailto, timeout=timeout)
 
 
 def _modo_titulo(mailto: Optional[str], timeout: float) -> None:
@@ -1143,7 +1355,10 @@ def _modo_titulo(mailto: Optional[str], timeout: float) -> None:
         "Para teses brasileiras, a BDTD e o Oasisbr têm cobertura maior."
     )
     if not submit:
+        if "res_titulo" in st.session_state:
+            render_obras(**st.session_state["res_titulo"], mailto=mailto, timeout=timeout)
         return
+    st.session_state.pop("res_titulo", None)
     if len(titulo.strip()) < 3:
         st.warning("Digite pelo menos 3 letras do título.")
         return
@@ -1157,9 +1372,10 @@ def _modo_titulo(mailto: Optional[str], timeout: float) -> None:
     if not registros:
         st.info("Nada encontrado. Tente menos palavras, outro tipo de obra ou sem o filtro de ano.")
         return
-    render_obras(registros, "metadados_titulo", mailto, timeout, metricas=[
+    st.session_state["res_titulo"] = dict(registros=registros, prefixo="metadados_titulo", busca=titulo, metricas=[
         ("Crossref", sum(r["fonte"] == "Crossref" for r in registros)),
         ("Open Library", sum(r["fonte"] == "Open Library" for r in registros))])
+    render_obras(**st.session_state["res_titulo"], mailto=mailto, timeout=timeout)
 
 
 ROTULOS_REVISTA = {
@@ -1185,23 +1401,30 @@ def _modo_revista(mailto: Optional[str], timeout: float) -> None:
         nome = st.text_input("Nome da revista", placeholder="Ex.: Perspectivas em Ciência da Informação")
         linhas = st.slider("Resultados", min_value=5, max_value=50, value=10, step=5)
         submit = st.form_submit_button("Buscar revista", type="primary")
-    if not submit:
+    if submit:
+        st.session_state.pop("res_revistas", None)
+        if len(nome.strip()) < 3:
+            st.warning("Digite pelo menos 3 letras do nome.")
+            return
+        try:
+            with st.spinner("Buscando..."):
+                st.session_state["res_revistas"] = _revistas_cached(nome.strip(), int(linhas), mailto, timeout)
+        except requests.RequestException as erro:
+            st.error(f"Não foi possível consultar agora ({erro.__class__.__name__}). Tente de novo em alguns segundos.")
+            return
+    if "res_revistas" not in st.session_state:
         return
-    if len(nome.strip()) < 3:
-        st.warning("Digite pelo menos 3 letras do nome.")
-        return
-    try:
-        with st.spinner("Buscando..."):
-            revistas = _revistas_cached(nome.strip(), int(linhas), mailto, timeout)
-    except requests.RequestException as erro:
-        st.error(f"Não foi possível consultar agora ({erro.__class__.__name__}). Tente de novo em alguns segundos.")
-        return
+    revistas = st.session_state["res_revistas"]
     if not revistas:
         st.info("Nenhuma revista encontrada. Confira os acentos ou tente parte do nome.")
         return
     df = registros_para_df(revistas, ROTULOS_REVISTA)
     st.dataframe(df, use_container_width=True, hide_index=True,
                  column_config={"Portal ISSN": st.column_config.LinkColumn("Portal ISSN")})
+    if len(revistas) >= 2:
+        st.markdown("**DOIs registrados por revista**")
+        _barras(pd.DataFrame([{"revista": r["revista"], "DOIs": r.get("total_dois") or 0} for r in revistas]),
+                "revista", "DOIs")
     render_downloads(df, revistas, "metadados_revistas", mailto, timeout, catalogo=False)
     st.caption("Para analisar os artigos de uma revista, use a aba Busca por Query com o filtro `issn=XXXX-XXXX`.")
     for r in revistas[:50]:
@@ -1320,6 +1543,7 @@ def main() -> None:
             query_submit = st.form_submit_button("Buscar e Analisar", type="primary")
 
         if query_submit:
+            st.session_state.pop("resultado_query", None)
             if not query.strip():
                 st.warning("Informe uma consulta em 'Consulta'.")
             else:
@@ -1369,17 +1593,23 @@ def main() -> None:
                         params["_pages_retrieved"] = paging_meta["pages_retrieved"]
                         if "offsets" in paging_meta:
                             params["_offsets"] = paging_meta["offsets"]
-                        render_query_results(
+                        # Guardado na sessão: os controles da análise recarregam a página.
+                        st.session_state["resultado_query"] = dict(
                             query=query.strip(),
                             filters=filters,
                             params=params,
                             js=js,
                             status=status,
                             timeout=float(timeout),
-                            top_authors_n=top_authors_n,
-                            top_terms_n=top_terms_n,
-                            table_preview_rows=table_preview_rows,
                         )
+
+        if "resultado_query" in st.session_state:
+            render_query_results(
+                **st.session_state["resultado_query"],
+                top_authors_n=top_authors_n,
+                top_terms_n=top_terms_n,
+                table_preview_rows=table_preview_rows,
+            )
 
     with doi_tab:
         render_metadata_tab(mailto=mailto.strip() or None, timeout=float(timeout))
