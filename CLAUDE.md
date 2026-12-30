@@ -4,7 +4,8 @@ Ferramentas para consultar a API pública da Crossref (`/works`): biblioteca Pyt
 
 ## Estrutura
 - `crossref_client.py`: toda a lógica de acesso à API (busca, paginação por cursor/offset, filtros, DOI). Mudanças de comportamento começam aqui.
-- `streamlit_app.py`: interface web (busca, gráficos, rankings, cache, downloads JSON/CSV/Parquet).
+- `streamlit_app.py`: interface web (busca, gráficos, rankings, cache, downloads JSON/CSV/Parquet). A aba "Metadados" (`render_metadata_tab`) tem três modos (DOI/ISBN, título, revista) e usa `metadata_lookup.py`. Downloads incluem "todos os campos" (`todos_os_campos_df`, achata o `_bruto`).
+- `metadata_lookup.py`: metadados por DOI ou ISBN. Normaliza e valida identificadores (`identificar`), busca na Crossref (`/works/{doi}`, `filter=isbn:` só com dígitos, sem hífens) e, para ISBN sem DOI, na Open Library. Devolve registros planos (`flatten_crossref`, `flatten_openlibrary`) com os mesmos campos e o original em `_bruto`. Busca por título: `crossref_por_titulo` (`query.title`, tipos em `TIPOS_OBRA`, remove `TIPOS_RUIDO`) e `openlibrary_por_titulo`. Revistas: `crossref_revistas` (`/journals`, precisa de acentos). BibTeX vem de `/works/{doi}/transform/application/x-bibtex`. Novas tentativas em 429.
 - `Untitled-1.py`: CLI, um wrapper fino sobre `crossref_client.py`. O nome é herdado; renomear exige atualizar README e `.vscode/launch.json`.
 - `notebooks/`: tutoriais e um notebook pronto para o Colab (`Crossref_Insight_Colab.ipynb`).
 - `.vscode/`: configurações de execução/debug (Streamlit e CLI).
